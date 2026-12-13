@@ -1,6 +1,5 @@
 import { CommonNumberTag, DeviceTypeId, Endpoint, EndpointNumber, PowerSourceTag, ServerNode } from "@matter/main";
 import { DescriptorServer } from "@matter/main/behaviors/descriptor";
-import { DeviceEnergyManagementServer } from "@matter/main/behaviors/device-energy-management";
 import { ElectricalPowerMeasurementServer } from "@matter/main/behaviors/electrical-power-measurement";
 import { IdentifyServer } from "@matter/main/behaviors/identify";
 import { PowerSourceServer } from "@matter/main/behaviors/power-source";
@@ -27,9 +26,8 @@ import {
     powerValues,
 } from "../shared/energy.js";
 import { MAX_SOC, MIN_SOC, SolarInverter } from "../sim/solar.js";
+import { adjustableDemServer } from "./dem.js";
 
-/** DEM reporting a 24 h forecast only: neither the inverter nor the battery accepts adjustments. */
-const ForecastDemServer = DeviceEnergyManagementServer.with("PowerForecastReporting");
 const DcPowerMeasurementServer = ElectricalPowerMeasurementServer.with("DirectCurrent");
 const BatteryPowerSourceServer = PowerSourceServer.with("Battery", "Rechargeable");
 const WiredPowerSourceServer = PowerSourceServer.with("Wired");
@@ -119,7 +117,13 @@ export async function addEndpoints(node: ServerNode, solar: SolarInverter) {
             PowerMeasurementServer,
             EnergyMeasurementServer,
             PowerTopologyServer.with("TreeTopology"),
-            ForecastDemServer,
+            // PowerAdjustRequest curtails the array: power is the most it may generate, as a negative value.
+            adjustableDemServer({
+                minW: -arrayW,
+                maxW: 0,
+                apply: adjustment => solar.adjustSolar(adjustment && { ...adjustment, watts: -adjustment.watts }),
+                energyWh: () => -solar.settings.value.solarExportedWh,
+            }),
             demModeServer(() => {}),
         ),
         {
@@ -222,7 +226,13 @@ export async function addEndpoints(node: ServerNode, solar: SolarInverter) {
             PowerMeasurementServer,
             EnergyMeasurementServer,
             PowerTopologyServer.with("TreeTopology"),
-            ForecastDemServer,
+            // PowerAdjustRequest holds the battery at the requested flow: positive charges, negative discharges.
+            adjustableDemServer({
+                minW: -batteryMaxW,
+                maxW: batteryMaxW,
+                apply: adjustment => solar.adjustBattery(adjustment),
+                energyWh: () => solar.settings.value.batteryChargedWh - solar.settings.value.batteryDischargedWh,
+            }),
             demModeServer(() => {}),
         ),
         {
