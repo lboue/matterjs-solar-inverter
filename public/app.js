@@ -43,6 +43,10 @@ socket.on("state", s => {
     $("clearSky").textContent = formatPower(s.clearSkyW);
     $("cloud").textContent = s.auto ? "Clear sky" : `${Math.round(s.cloudFactor * 100)} % of clear sky`;
     $("batterySpec").textContent = `${(s.batteryCapacityWh / 1000).toFixed(0)} kWh / ${formatPower(s.batteryMaxW)}`;
+    $("stringsStatus").innerHTML = s.strings.map(x => `${x.label}: ${formatPower(x.watts)}`).join("<br>");
+    $("packsStatus").innerHTML = s.packs
+        .map((p, i) => `${i + 1}: ${p.socPercent.toFixed(1)} % · ${p.watts > 1 ? "+" : ""}${formatPower(p.watts)}`)
+        .join("<br>");
     $("solarEnergy").textContent = `${s.solarExportedKWh.toFixed(3)} kWh`;
     $("batteryEnergy").textContent = `${s.batteryChargedKWh.toFixed(2)} / ${s.batteryDischargedKWh.toFixed(2)} kWh`;
     $("message").textContent = s.message || "–";

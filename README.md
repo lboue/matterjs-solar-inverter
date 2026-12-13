@@ -49,18 +49,20 @@ The **Settings** tab shows the QR code and the fabrics the device belongs to. It
 | Endpoint | Device types | Clusters |
 |---|---|---|
 | 1 | Solar Power (0x0017) + Power Source (0x0011) + Electrical Sensor (0x0510) + Device Energy Management (0x050D) | Descriptor (tag Grid), Identify, Power Source (Wired AC), Electrical Power Measurement (AC output, **negative** while generating), Electrical Energy Measurement (exported), Power Topology (Tree), Device Energy Management (PowerForecastReporting, PowerAdjustment, `esaType` SolarPv), Device Energy Management Mode |
-| 2, child of 1 | Electrical Sensor (0x0510), the PV string | Descriptor (tags Solar, One), Electrical Power Measurement (DC), Electrical Energy Measurement (exported), Power Topology, User Label |
+| 2, child of 1 | Electrical Sensor (0x0510), PV string 1 ("East roof") | Descriptor (tags Solar, One), Electrical Power Measurement (DC), Electrical Energy Measurement (exported), Power Topology, User Label |
+| 5, child of 1 | Electrical Sensor (0x0510), PV string 2 ("West roof") | Same as endpoint 2, with tags Solar, Two |
 | 3, child of 1 | Battery Storage (0x0018) + Power Source (0x0011) + Electrical Sensor (0x0510) + Device Energy Management (0x050D), the battery's AC side | Descriptor (tag Grid), Identify, Power Source (Wired AC), Electrical Power Measurement (AC, **positive** while charging, **negative** while discharging), Electrical Energy Measurement (imported = charged, exported = discharged), Power Topology (Tree), Device Energy Management (PowerForecastReporting, PowerAdjustment, `esaType` BatteryStorage), Device Energy Management Mode |
-| 4, child of 3 | Power Source (0x0011) + Electrical Sensor (0x0510), the DC battery pack | Descriptor (tag Battery), Power Source (Battery, Rechargeable: `batPercentRemaining`, `batChargeState`, `batChargeLevel`, `batTimeRemaining`, `batTimeToFullCharge`), Electrical Power Measurement (DC, same signs as endpoint 3), Electrical Energy Measurement, Power Topology |
+| 4, child of 3 | Power Source (0x0011) + Electrical Sensor (0x0510), DC battery pack 1 | Descriptor (tags Battery, One), Power Source (Battery, Rechargeable: `batPercentRemaining`, `batChargeState`, `batChargeLevel`, `batTimeRemaining`, `batTimeToFullCharge`), Electrical Power Measurement (DC, same signs as endpoint 3), Electrical Energy Measurement, Power Topology |
+| 6, child of 3 | Power Source (0x0011) + Electrical Sensor (0x0510), DC battery pack 2 | Same as endpoint 4, with tags Battery, Two |
 
-The battery is a child of the Solar Power endpoint, the layout matter-esp32-home-energy-manager looks for. Battery Storage needs a Power Source and an Electrical Sensor on each side of the battery inverter, and one Power Source cannot be both Wired and Battery, so the state of charge is on endpoint 4 while the AC power is on endpoint 3. Conversion losses are not simulated: both sides carry the same flow.
+The battery is a child of the Solar Power endpoint, the layout matter-esp32-home-energy-manager looks for. Battery Storage needs a Power Source and an Electrical Sensor on each side of the battery inverter, and one Power Source cannot be both Wired and Battery, so each pack's state of charge is on its own endpoint (4 and 6) while the AC power of the whole battery is on endpoint 3. Conversion losses are not simulated: the AC side carries the sum of the packs' flows.
 
 ## Power adjustment
 
 Both DEM endpoints accept `PowerAdjustRequest` and `CancelPowerAdjustRequest`. An adjustment lasts 10 s to 24 h.
 
 - **Inverter (endpoint 1):** power goes from −5 kW to 0 and caps generation, so −1 500 000 mW limits the array to 1.5 kW.
-- **Battery (endpoint 3):** power goes from −3 kW to +3 kW. The battery holds that flow (positive charges, negative discharges) within its state-of-charge limits, instead of following the solar surplus.
+- **Battery (endpoint 3):** power goes from −5 kW to +5 kW, the packs' combined rate. The battery holds that flow (positive charges, negative discharges) within its state-of-charge limits, instead of following the solar surplus.
 
 While an adjustment runs:
 - `ESAState` is `PowerAdjustActive`.
@@ -84,9 +86,13 @@ A request whose cause the mode opts out of is rejected with `CONSTRAINT_ERROR`. 
 
 ## Model
 
-- **Array:** 5 kW peak. The clear-sky curve is `sin^1.5` between 07:00 and 19:00 local time.
+- **Array:** 5 kW peak across two strings. The east roof has 3 kW and peaks late morning. The west roof has 2 kW and peaks early afternoon. Each string's clear-sky curve is `sin^1.5` between 07:00 and 19:00 local time, skewed towards its side of the day. Generation is shared between the strings in proportion to their clear-sky output, up to each string's peak.
 - **Solar output:** follows the sun curve by default. Moving the *Solar generation* slider switches to manual output and records a **cloud factor** (manual ÷ clear sky), which then scales the forecast.
-- **Battery:** 10 kWh with a 3 kW maximum rate. It charges from surplus solar and covers any deficit against the house load, staying between 5 % and 100 %. Its state of charge can be set with a slider.
+- **Battery:** two packs behind one battery inverter. Pack 1 is 10 kWh with a 3 kW maximum rate, and pack 2 is 5 kWh with 2 kW. The battery charges from surplus solar and covers any deficit against the house load, keeping each pack between 5 % and 100 %.
+  - Charging fills the packs in proportion to their free room.
+  - Discharging drains them in proportion to their usable energy.
+  - Whatever a pack cannot take goes to the other pack.
+  - The *Battery charge* slider sets both packs to the same state of charge.
 - **House load:** a slider, 400 W by default. Grid power = house − solar + battery, where positive means import.
 - **Simulation speed:** speeds up battery charging and discharging. Solar always follows the real time of day.
 

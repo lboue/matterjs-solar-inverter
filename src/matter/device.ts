@@ -25,7 +25,7 @@ import {
     powerMeasurementState,
     powerValues,
 } from "../shared/energy.js";
-import { MAX_SOC, MIN_SOC, SolarInverter } from "../sim/solar.js";
+import { MAX_SOC, MIN_SOC, PackState, PV_STRINGS, SolarInverter } from "../sim/solar.js";
 import { adjustableDemServer } from "./dem.js";
 
 const DcPowerMeasurementServer = ElectricalPowerMeasurementServer.with("DirectCurrent");
@@ -96,18 +96,55 @@ function demState(esaType: DeviceEnergyManagement.EsaType, absMinPowerW: number,
     };
 }
 
+/** Endpoint numbers of the PV strings and battery packs, in PV_STRINGS and packs order. */
+const STRING_ENDPOINTS = [2, 5];
+const PACK_ENDPOINTS = [4, 6];
+/** Endpoint ids of the first string and pack predate the second ones and stay unchanged so storage carries over. */
+const STRING_IDS = ["pv-string", "pv-string-2"];
+const PACK_IDS = ["battery-pack", "battery-pack-2"];
+const NUMBER_TAGS = [CommonNumberTag.One, CommonNumberTag.Two];
+
+function chargeLevel(socPercent: number) {
+    if (socPercent < 10) return PowerSource.BatChargeLevel.Critical;
+    if (socPercent < 20) return PowerSource.BatChargeLevel.Warning;
+    return PowerSource.BatChargeLevel.Ok;
+}
+
+function chargeState(socPercent: number, packW: number) {
+    if (packW > 1) return PowerSource.BatChargeState.IsCharging;
+    if (socPercent >= 99.9) return PowerSource.BatChargeState.IsAtFullCharge;
+    return PowerSource.BatChargeState.IsNotCharging;
+}
+
+/** Battery Power Source attributes that follow a pack's state. */
+function packPowerSource(pack: PackState, packW: number) {
+    return {
+        batPercentRemaining: Math.round(pack.socPercent * 2),
+        batChargeLevel: chargeLevel(pack.socPercent),
+        batChargeState: chargeState(pack.socPercent, packW),
+        batChargingCurrent: Math.max(0, Math.round((packW * 1e6) / BATTERY_VOLTAGE_MV)),
+        ...batteryTimes(pack.capacityWh, pack.socPercent, packW),
+    };
+}
+
+const energy = (importedWh: number, exportedWh: number) => ({
+    cumulativeEnergy: { imported: { energy: Math.round(importedWh * 1000) }, exported: { energy: Math.round(exportedWh * 1000) } },
+});
+
 /**
  * Endpoint 1 is the solar inverter (Solar Power + Power Source + Electrical Sensor + DEM) at the AC connection, with
  * children:
- * - endpoint 2: the PV string, an Electrical Sensor measuring DC output
- * - endpoint 3: the battery's AC connection (Battery Storage + Power Source + Electrical Sensor + DEM), with child
- *   - endpoint 4: the DC battery pack (Power Source with the battery state + Electrical Sensor)
+ * - endpoints 2 and 5: the PV strings, Electrical Sensors measuring DC output
+ * - endpoint 3: the battery's AC connection (Battery Storage + Power Source + Electrical Sensor + DEM), with children
+ *   - endpoints 4 and 6: the DC battery packs (Power Source with the pack's state + Electrical Sensor)
  *
- * The battery stays a child of the Solar Power endpoint, the layout matter-esp32-home-energy-manager looks for. Its
- * state of charge now lives on endpoint 4, because one Power Source cluster cannot be both Wired and Battery.
+ * The battery stays a child of the Solar Power endpoint, the layout matter-esp32-home-energy-manager looks for. The
+ * state of charge lives on the packs, because one Power Source cluster cannot be both Wired and Battery.
  */
 export async function addEndpoints(node: ServerNode, solar: SolarInverter) {
-    const { arrayW, batteryMaxW } = solar.settings.value;
+    const { arrayW, packs } = solar.settings.value;
+    const batteryMaxW = solar.batteryMaxW;
+    const stringPeaks = solar.stringPeakW();
 
     const inverter = new Endpoint(
         SolarPowerDevice.with(
@@ -144,7 +181,7 @@ export async function addEndpoints(node: ServerNode, solar: SolarInverter) {
                 order: 0,
                 description: "Inverter AC output",
                 wiredCurrentType: PowerSource.WiredCurrentType.Ac,
-                endpointList: [EndpointNumber(1), EndpointNumber(2)],
+                endpointList: [1, ...STRING_ENDPOINTS].map(n => EndpointNumber(n)),
             },
             electricalPowerMeasurement: powerMeasurementState(-arrayW, 0),
             electricalEnergyMeasurement: energyMeasurementState(),
@@ -155,68 +192,70 @@ export async function addEndpoints(node: ServerNode, solar: SolarInverter) {
     );
     await node.add(inverter);
 
-    const pvString = new Endpoint(
-        ElectricalSensorEndpoint.with(
-            TaggedDescriptorServer,
-            DcPowerMeasurementServer,
-            EnergyMeasurementServer,
-            NodePowerTopologyServer,
-            UserLabelServer,
-        ),
-        {
-            id: "pv-string",
-            number: 2,
-            // Solar Power's Electrical Sensor children are tagged Solar plus a number telling strings apart.
-            descriptor: { tagList: [PowerSourceTag.Solar, CommonNumberTag.One] },
-            electricalPowerMeasurement: dcPowerMeasurementState(-arrayW, 0, DC_STRING_VOLTAGE_MV),
-            electricalEnergyMeasurement: energyMeasurementState(),
-            powerTopology: {},
-            userLabel: { labelList: [{ label: "string", value: "Roof array" }] },
-        },
-    );
-    await inverter.add(pvString);
+    const pvStrings: Endpoint[] = [];
+    for (const [i, string] of PV_STRINGS.entries()) {
+        const pvString = new Endpoint(
+            ElectricalSensorEndpoint.with(
+                TaggedDescriptorServer,
+                DcPowerMeasurementServer,
+                EnergyMeasurementServer,
+                NodePowerTopologyServer,
+                UserLabelServer,
+            ),
+            {
+                id: STRING_IDS[i],
+                number: STRING_ENDPOINTS[i],
+                // Solar Power's Electrical Sensor children are tagged Solar plus a number telling strings apart.
+                descriptor: { tagList: [PowerSourceTag.Solar, NUMBER_TAGS[i]] },
+                electricalPowerMeasurement: dcPowerMeasurementState(-Math.round(stringPeaks[i]), 0, DC_STRING_VOLTAGE_MV),
+                electricalEnergyMeasurement: energyMeasurementState(),
+                powerTopology: {},
+                userLabel: { labelList: [{ label: "string", value: string.label }] },
+            },
+        );
+        await inverter.add(pvString);
+        pvStrings.push(pvString);
+    }
 
     // Battery Storage (§14.4) needs a Power Source and an Electrical Sensor on each side of the battery inverter:
-    // endpoint 3 is the AC connection to the premises wiring, endpoint 4 the DC battery pack behind it.
-    const batteryPack = new Endpoint(
-        ElectricalSensorEndpoint.with(
-            TaggedDescriptorServer,
-            BatteryPowerSourceServer,
-            DcPowerMeasurementServer,
-            EnergyMeasurementServer,
-            NodePowerTopologyServer,
-        ),
-        {
-            id: "battery-pack",
-            number: 4,
-            descriptor: {
-                deviceTypeList: [deviceType(PowerSourceEndpoint), deviceType(ElectricalSensorEndpoint)],
-                tagList: [PowerSourceTag.Battery],
-            },
-            powerSource: {
-                status: PowerSource.PowerSourceStatus.Active,
-                order: 2,
-                description: "Battery",
-                batVoltage: BATTERY_VOLTAGE_MV,
-                batPercentRemaining: Math.round(solar.settings.value.socPercent * 2),
-                batChargeLevel: PowerSource.BatChargeLevel.Ok,
-                batReplacementNeeded: false,
-                batReplaceability: PowerSource.BatReplaceability.NotReplaceable,
-                batPresent: true,
-                batCapacity: Math.round((solar.settings.value.batteryCapacityWh * 1000) / (BATTERY_VOLTAGE_MV / 1000)),
-                batChargeState: PowerSource.BatChargeState.IsNotCharging,
-                batFunctionalWhileCharging: true,
-                batChargingCurrent: 0,
-                batTimeRemaining: null,
-                batTimeToFullCharge: null,
-                activeBatFaults: [],
-                activeBatChargeFaults: [],
-                endpointList: [EndpointNumber(4)],
-            },
-            electricalPowerMeasurement: dcPowerMeasurementState(-batteryMaxW, batteryMaxW, BATTERY_VOLTAGE_MV),
-            electricalEnergyMeasurement: energyMeasurementState(),
-            powerTopology: {},
-        },
+    // endpoint 3 is the AC connection to the premises wiring, the packs are the DC side behind it.
+    const batteryPacks = packs.map(
+        (pack, i) =>
+            new Endpoint(
+                ElectricalSensorEndpoint.with(
+                    TaggedDescriptorServer,
+                    BatteryPowerSourceServer,
+                    DcPowerMeasurementServer,
+                    EnergyMeasurementServer,
+                    NodePowerTopologyServer,
+                ),
+                {
+                    id: PACK_IDS[i],
+                    number: PACK_ENDPOINTS[i],
+                    descriptor: {
+                        deviceTypeList: [deviceType(PowerSourceEndpoint), deviceType(ElectricalSensorEndpoint)],
+                        tagList: [PowerSourceTag.Battery, NUMBER_TAGS[i]],
+                    },
+                    powerSource: {
+                        status: PowerSource.PowerSourceStatus.Active,
+                        order: 2 + i,
+                        description: `Battery pack ${i + 1}`,
+                        batVoltage: BATTERY_VOLTAGE_MV,
+                        batReplacementNeeded: false,
+                        batReplaceability: PowerSource.BatReplaceability.NotReplaceable,
+                        batPresent: true,
+                        batCapacity: Math.round((pack.capacityWh * 1000) / (BATTERY_VOLTAGE_MV / 1000)),
+                        batFunctionalWhileCharging: true,
+                        activeBatFaults: [],
+                        activeBatChargeFaults: [],
+                        endpointList: [EndpointNumber(PACK_ENDPOINTS[i])],
+                        ...packPowerSource(pack, 0),
+                    },
+                    electricalPowerMeasurement: dcPowerMeasurementState(-pack.maxW, pack.maxW, BATTERY_VOLTAGE_MV),
+                    electricalEnergyMeasurement: energyMeasurementState(),
+                    powerTopology: {},
+                },
+            ),
     );
     const battery = new Endpoint(
         BatteryStorageDevice.with(
@@ -238,8 +277,8 @@ export async function addEndpoints(node: ServerNode, solar: SolarInverter) {
         {
             id: "battery",
             number: 3,
-            // Added as a part so the device type conformance check sees the whole Battery Storage composition.
-            parts: [batteryPack],
+            // Added as parts so the device type conformance check sees the whole Battery Storage composition.
+            parts: batteryPacks,
             descriptor: {
                 deviceTypeList: [
                     deviceType(BatteryStorageDevice),
@@ -254,7 +293,7 @@ export async function addEndpoints(node: ServerNode, solar: SolarInverter) {
                 order: 1,
                 description: "Battery AC connection",
                 wiredCurrentType: PowerSource.WiredCurrentType.Ac,
-                endpointList: [EndpointNumber(3), EndpointNumber(4)],
+                endpointList: [3, ...PACK_ENDPOINTS].map(n => EndpointNumber(n)),
             },
             electricalPowerMeasurement: powerMeasurementState(-batteryMaxW, batteryMaxW),
             electricalEnergyMeasurement: energyMeasurementState(),
@@ -265,16 +304,16 @@ export async function addEndpoints(node: ServerNode, solar: SolarInverter) {
     );
     await inverter.add(battery);
 
-
-    return { inverter, pvString, battery, batteryPack };
+    return { inverter, pvStrings, battery, batteryPacks };
 }
 
 /** Mirrors simulator changes onto the Matter endpoints. Updates are serialised and coalesced. */
 export function bindEndpoints(
     solar: SolarInverter,
-    endpoints: { inverter: Endpoint; pvString: Endpoint; battery: Endpoint; batteryPack: Endpoint },
+    endpoints: { inverter: Endpoint; pvStrings: Endpoint[]; battery: Endpoint; batteryPacks: Endpoint[] },
 ) {
-    const { inverter, pvString, battery, batteryPack } = endpoints;
+    const { inverter, pvStrings, battery, batteryPacks } = endpoints;
+    const all = [inverter, ...pvStrings, battery, ...batteryPacks];
     let pending = false;
     let running: Promise<void> = Promise.resolve();
     let lastEnergyPush = 0;
@@ -283,57 +322,37 @@ export function bindEndpoints(
     const push = async () => {
         pending = false;
         const s = solar.settings.value;
-        const solarW = -solar.solarW;
-        const batteryW = solar.batteryW;
+        const { stringW, packW } = solar;
 
         await inverter.set({ deviceEnergyManagement: { forecast: solar.solarForecast } } as never);
         await battery.set({ deviceEnergyManagement: { forecast: solar.batteryForecast } } as never);
-        await batteryPack.set({
-            powerSource: {
-                batPercentRemaining: Math.round(s.socPercent * 2),
-                batChargeLevel: s.socPercent < 10 ? PowerSource.BatChargeLevel.Critical : s.socPercent < 20 ? PowerSource.BatChargeLevel.Warning : PowerSource.BatChargeLevel.Ok,
-                batChargeState: batteryW > 1
-                    ? PowerSource.BatChargeState.IsCharging
-                    : s.socPercent >= 99.9
-                        ? PowerSource.BatChargeState.IsAtFullCharge
-                        : PowerSource.BatChargeState.IsNotCharging,
-                batChargingCurrent: Math.max(0, Math.round((batteryW * 1e6) / BATTERY_VOLTAGE_MV)),
-                ...batteryTimes(s.batteryCapacityWh, s.socPercent, batteryW),
-            },
-        } as never);
+        for (const [i, pack] of batteryPacks.entries()) {
+            await pack.set({ powerSource: packPowerSource(s.packs[i], packW[i] ?? 0) } as never);
+        }
 
         // Power is pushed when it changes; cumulative energy at most every 10 s to keep event traffic down.
-        const power = `${Math.round(solarW)}/${Math.round(batteryW)}`;
+        const power = [...stringW, ...packW].map(Math.round).join("/");
         const now = Date.now();
         if (power !== lastPower || now - lastEnergyPush > 10_000) {
             lastPower = power;
-            await inverter.setStateOf(PowerMeasurementServer, powerValues(solarW));
-            await pvString.setStateOf(DcPowerMeasurementServer, dcPowerValues(solarW, DC_STRING_VOLTAGE_MV));
-            // Conversion losses are not simulated, so both sides of the battery inverter carry the same flow.
-            await battery.setStateOf(PowerMeasurementServer, powerValues(batteryW));
-            await batteryPack.setStateOf(DcPowerMeasurementServer, dcPowerValues(batteryW, BATTERY_VOLTAGE_MV));
+            await inverter.setStateOf(PowerMeasurementServer, powerValues(-solar.solarW));
+            for (const [i, pvString] of pvStrings.entries()) {
+                await pvString.setStateOf(DcPowerMeasurementServer, dcPowerValues(-stringW[i], DC_STRING_VOLTAGE_MV));
+            }
+            // Conversion losses are not simulated: the AC side carries the sum of the packs' flows.
+            await battery.setStateOf(PowerMeasurementServer, powerValues(solar.batteryW));
+            for (const [i, pack] of batteryPacks.entries()) {
+                await pack.setStateOf(DcPowerMeasurementServer, dcPowerValues(packW[i] ?? 0, BATTERY_VOLTAGE_MV));
+            }
         }
         if (now - lastEnergyPush > 10_000) {
             lastEnergyPush = now;
-            await inverter.act(agent => {
-                agent.get(EnergyMeasurementServer).setMeasurement({
-                    cumulativeEnergy: { imported: { energy: 0 }, exported: { energy: Math.round(s.solarExportedWh * 1000) } },
-                });
-            });
-            // The single PV string produces everything the inverter exports.
-            await pvString.act(agent => {
-                agent.get(EnergyMeasurementServer).setMeasurement({
-                    cumulativeEnergy: { imported: { energy: 0 }, exported: { energy: Math.round(s.solarExportedWh * 1000) } },
-                });
-            });
-            const batteryEnergy = {
-                cumulativeEnergy: {
-                    imported: { energy: Math.round(s.batteryChargedWh * 1000) },
-                    exported: { energy: Math.round(s.batteryDischargedWh * 1000) },
-                },
-            };
-            await battery.act(agent => agent.get(EnergyMeasurementServer).setMeasurement(batteryEnergy));
-            await batteryPack.act(agent => agent.get(EnergyMeasurementServer).setMeasurement(batteryEnergy));
+            const measure = (endpoint: Endpoint, value: ReturnType<typeof energy>) =>
+                endpoint.act(agent => agent.get(EnergyMeasurementServer).setMeasurement(value));
+            await measure(inverter, energy(0, s.solarExportedWh));
+            for (const [i, pvString] of pvStrings.entries()) await measure(pvString, energy(0, s.stringExportedWh[i] ?? 0));
+            await measure(battery, energy(s.batteryChargedWh, s.batteryDischargedWh));
+            for (const [i, pack] of batteryPacks.entries()) await measure(pack, energy(s.packs[i].chargedWh, s.packs[i].dischargedWh));
         }
     };
 
@@ -342,7 +361,7 @@ export function bindEndpoints(
         pending = true;
         running = running.then(push).catch(error => {
             // Updates racing a factory reset are dropped; the reset publishes fresh state once the node is back.
-            if (!inverter.lifecycle.isReady || !battery.lifecycle.isReady || !batteryPack.lifecycle.isReady) return;
+            if (all.some(endpoint => !endpoint.lifecycle.isReady)) return;
             console.error("Failed to update Matter state", error);
         });
     });
