@@ -225,6 +225,16 @@ export class SolarInverter extends EventEmitter {
         this.#changed(true);
     }
 
+    setPackSoc(index: number, percent: number) {
+        const { packs } = this.settings.value;
+        if (!Number.isInteger(index) || index < 0 || index >= packs.length) return `No battery pack ${index + 1}`;
+        if (!Number.isFinite(percent) || percent < 0 || percent > 100) return "State of charge must be 0–100 %";
+        const socPercent = Math.round(percent * 10) / 10;
+        this.settings.update({ packs: packs.map((p, i) => (i === index ? { ...p, socPercent } : p)) });
+        this.lastMessage = `Battery pack ${index + 1} set to ${Math.round(percent)} %`;
+        this.#changed(true);
+    }
+
     setHouseLoad(watts: number) {
         if (!Number.isFinite(watts) || watts < 0 || watts > 15_000) return "House load must be between 0 and 15 kW";
         this.settings.update({ houseLoadW: Math.round(watts) });

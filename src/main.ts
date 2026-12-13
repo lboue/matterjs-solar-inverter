@@ -50,6 +50,7 @@ startWebServer(WEB_PORT, {
             case "setAuto": return solar.setAuto(Boolean(args.auto));
             case "setSolar": return solar.setSolar(Number(args.watts));
             case "setSoc": return solar.setSoc(Number(args.percent));
+            case "setPackSoc": return solar.setPackSoc(Number(args.index), Number(args.percent));
             case "setHouseLoad": return solar.setHouseLoad(Number(args.watts));
             case "setSpeed": return solar.setSpeed(Number(args.speed));
             case "factoryReset": return solar.factoryReset();

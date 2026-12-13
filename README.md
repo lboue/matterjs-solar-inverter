@@ -92,7 +92,7 @@ A request whose cause the mode opts out of is rejected with `CONSTRAINT_ERROR`. 
   - Charging fills the packs in proportion to their free room.
   - Discharging drains them in proportion to their usable energy.
   - Whatever a pack cannot take goes to the other pack.
-  - The *Battery charge* slider sets both packs to the same state of charge.
+  - Each pack has its own *Battery pack N charge* slider. The `setSoc` action still sets every pack at once.
 - **House load:** a slider, 400 W by default. Grid power = house − solar + battery, where positive means import.
 - **Simulation speed:** speeds up battery charging and discharging. Solar always follows the real time of day.
 
